@@ -163,3 +163,13 @@ Versions before 2.1.0 were private test builds (1.x under the earlier name Lumin
   - **Portable Package**: `Displicare-v2.5.4-Portable.zip` (221 KB)
     - SHA256: `177D770EC4F0CD2D7A4C5E99FC7CC2D6BBF20E85D31450188841F6A19D01F425`
 - **Notes**: The backlight is written again after standby and when a screen appears, only to a monitor that still shows Displicare's value; display changes are read in the background so the window no longer freezes during a TV handshake; setup hotkeys move to Ctrl+Alt+Shift+digit (Ctrl+Alt is AltGr and took symbols from typing); Solar Sync takes its location from the exact time zone and its sun times from the local day; two monitors of one model keep their own settings; second-screen apps aren't taken for streams; an update no longer turns Start with Windows back on.
+
+### Version 2.5.5 Release
+- **Release Date**: 2026-12-27 03:58:46
+- **Assembly Version**: 2.5.5.0
+- **Packages in dist/v2.5.5/** (built by GitHub Actions, also on the GitHub Release):
+  - **Setup Installer**: `Displicare-v2.5.5-Setup.exe` (2.15 MB)
+    - SHA256: `2FF7F6211145FAC27428A78F85DFA986AF33028C3861CB330D317EA7246C3BD9`
+  - **Portable Package**: `Displicare-v2.5.5-Portable.zip` (231.3 KB)
+    - SHA256: `50976C1D0BF8AE51E3A177D40C9BA4EBB88E1DC2191947CE20B981EECD1F23AF`
+- **Notes**: A "!" on the tray icon warns about a monitor that ignores brightness changes or keeps disconnecting; one that keeps disconnecting gets no more brightness commands and is dimmed in software, also as a switch per monitor; a locked or damaged settings file is kept instead of overwritten; the brightness you set wins over the monitor's reading; a portable copy leaves the installed one's startup entry alone; the safe hotkey works during a stream change; auto-hide comes back after exiting during a switch.
