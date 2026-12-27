@@ -13,5 +13,7 @@ dist/*
 # Runtime files a portable/test run creates next to the exe
 settings.json
 settings.json.tmp
+settings.unreadable-*.json
+gamma-*.dat
 app.log
 portable.dat

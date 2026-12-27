@@ -58,15 +58,21 @@ jobs:
       - name: Resolve version
         id: ver
         shell: pwsh
+        # Through the environment, never pasted into the script: a quote in a tag name or the input would run as code
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+          GIT_REF: ${{ github.ref }}
+          GIT_REF_NAME: ${{ github.ref_name }}
         run: |
-          if ('${{ github.event_name }}' -eq 'workflow_dispatch') { $v = '${{ inputs.version }}' }
-          elseif ('${{ github.ref }}' -eq 'refs/heads/test-build') {
+          if ($env:EVENT_NAME -eq 'workflow_dispatch') { $v = $env:INPUT_VERSION }
+          elseif ($env:GIT_REF -eq 'refs/heads/test-build') {
             # 2.4.6-test in AssemblyInfo.cs gives 2.4.6-test.<run number>
             $info = Get-Content Properties/AssemblyInfo.cs -Raw
             if ($info -notmatch 'AssemblyInformationalVersion\("(\d+\.\d+(\.\d+)?)') { throw "No version in AssemblyInfo.cs" }
             $v = $Matches[1] + '-test.${{ github.run_number }}'
           }
-          else { $v = '${{ github.ref_name }}' }
+          else { $v = $env:GIT_REF_NAME }
           $v = $v.Trim().TrimStart('v', 'V')
           if ($v -notmatch '^\d+\.\d+(\.\d+){0,2}(-test(\.\d+)?)?$') { throw "Not a release version: '$v'" }
           "version=$v" >> $env:GITHUB_OUTPUT

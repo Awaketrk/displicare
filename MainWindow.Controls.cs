@@ -119,7 +119,7 @@ namespace Displicare
                                     Math.Abs(d.Contrast - contrast) > 0.001 ||
                                     Math.Abs(d.Gamma - gamma) > 0.001;
 
-                bool brightnessChanged = forceColor || d.UserBrightness != brightness || d.CurrentBrightness != (uint)brightness;
+                bool brightnessChanged = forceColor || d.UserBrightness != brightness;
 
                 d.UserBrightness = brightness;
                 d.ColorTemperature = kelvin;
@@ -197,6 +197,7 @@ namespace Displicare
                 var prof = ConfigManager.FindProfile(_settings.DisplayProfiles, d.MonitorKey, d.FriendlyName, d.DeviceName);
                 if (prof == null) continue;
                 d.UserBrightness = prof.Brightness;
+                d.BrightnessUnknown = false;
                 // Under warmth sync the screen follows the sun like the others; the profile keeps the user's color for later
                 d.ColorTemperature = WarmthSyncDrivesColor ? (int)SliderKelvin.Value : prof.ColorTemperature;
                 d.RedGain = prof.RedGain;
@@ -345,10 +346,9 @@ namespace Displicare
             _isUpdatingUi = true;
             if (includeBrightness)
             {
-                // Show actual hardware-read brightness for DDC/CI monitors
-                SliderBrightness.Value = d.SupportsDdcCi && d.UseHardwareBrightness
-                    ? (int)d.CurrentBrightness
-                    : d.UserBrightness;
+                // The brightness the user chose, not what the monitor reports: up to 2.5.4 a stuck monitor's 6% went on the
+                // slider, and the next color change saved it
+                SliderBrightness.Value = d.UserBrightness;
                 TxtBrightnessValue.Text = (int)SliderBrightness.Value + "%";
             }
             SliderKelvin.Value = d.ColorTemperature;

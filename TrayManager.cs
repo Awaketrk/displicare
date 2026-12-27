@@ -32,7 +32,15 @@ namespace Displicare
         /// <summary>A wheel notch over the tray icon: +1 up, -1 down.</summary>
         public event Action<int> OnBrightnessWheel;
 
+        /// <summary>The warning at the top of the menu was clicked.</summary>
+        public event Action OnWarningClicked;
+        public event Action OnWarningHidden;
+
         private TrayWheel _wheel;
+        private ToolStripMenuItem _warningItem, _hideWarningItem;
+        private Icon _warningIcon;
+        private string _tooltip = "Displicare: Display & Color Studio";
+        private string _warning;
 
         private ToolStripMenuItem _roomsMenu;
         private ToolStripSeparator _roomsSeparator;
@@ -94,10 +102,72 @@ namespace Displicare
 
         public void UpdateTooltip(string text)
         {
+            _tooltip = text;
             if (_notifyIcon != null)
             {
+                if (_warning != null) text = "⚠ " + _warning;
                 if (text.Length > 63) text = text.Substring(0, 60) + "...";
                 _notifyIcon.Text = text;
+            }
+        }
+
+        /// <summary>
+        /// Something is wrong with a monitor: a "!" on the tray icon, and what it is in the tooltip and at the top of the
+        /// menu. An empty list takes them away.
+        /// </summary>
+        public void ShowWarnings(System.Collections.Generic.IList<string> warnings)
+        {
+            if (_notifyIcon == null) return;
+            _warning = warnings.Count == 0 ? null : warnings[0] + (warnings.Count > 1 ? " (+" + (warnings.Count - 1) + ")" : "");
+            if (_warningItem != null)
+            {
+                _warningItem.Visible = _warning != null;
+                _warningItem.Text = "⚠ " + _warning;
+                _hideWarningItem.Visible = _warning != null;
+            }
+            UpdateTooltip(_tooltip);
+            try
+            {
+                Icon normal = _customIcon ?? SystemIcons.Application;
+                if (_warning != null && _warningIcon == null) _warningIcon = WithWarningMark(normal, SystemInformation.SmallIconSize);
+                _notifyIcon.Icon = _warning != null ? _warningIcon : normal;
+            }
+            catch (Exception ex) { App.Log("Tray warning icon error: " + ex.Message); }
+        }
+
+        [DllImport("user32.dll")]
+        private static extern bool DestroyIcon(IntPtr handle);
+
+        /// <summary>The icon with an amber "!" badge over its lower right corner.</summary>
+        internal static Icon WithWarningMark(Icon icon, System.Drawing.Size size)
+        {
+            using (var sized = new Icon(icon, size))
+            // Not Graphics.DrawIcon or Icon.ToBitmap: they turn the PNG images in app.ico into noise
+            using (var picture = Bitmap.FromHicon(sized.Handle))
+            using (var bitmap = new Bitmap(size.Width, size.Height))
+            {
+                using (var g = Graphics.FromImage(bitmap))
+                {
+                    g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+                    g.DrawImage(picture, new Rectangle(0, 0, size.Width, size.Height));
+
+                    // Two thirds of the icon: at 16 px anything smaller is a dot. The mark is drawn, not text, which blurs there
+                    float badge = size.Width * 0.68f, x = size.Width - badge, y = size.Height - badge;
+                    using (var edge = new SolidBrush(Color.FromArgb(26, 17, 26))) g.FillEllipse(edge, x - 0.5f, y - 0.5f, badge, badge);
+                    using (var amber = new SolidBrush(Color.FromArgb(255, 193, 7))) g.FillEllipse(amber, x + 0.5f, y + 0.5f, badge - 1.5f, badge - 1.5f);
+                    using (var dark = new SolidBrush(Color.FromArgb(26, 17, 26)))
+                    {
+                        float stroke = Math.Max(1.6f, badge * 0.18f), middle = x + badge / 2f - 0.25f;
+                        g.FillRectangle(dark, middle - stroke / 2f, y + badge * 0.2f, stroke, badge * 0.36f);
+                        g.FillRectangle(dark, middle - stroke / 2f, y + badge * 0.66f, stroke, stroke);
+                    }
+                }
+                IntPtr handle = bitmap.GetHicon();
+                try
+                {
+                    using (var borrowed = Icon.FromHandle(handle)) return (Icon)borrowed.Clone();
+                }
+                finally { DestroyIcon(handle); }
             }
         }
 
@@ -266,6 +336,16 @@ namespace Displicare
             header.Font = _headerFont;
             header.Enabled = false;
             menu.Items.Add(header);
+
+            // What's wrong with a monitor: only shown while something is (ShowWarnings)
+            _warningItem = new ToolStripMenuItem("", null, (s, e) => { if (OnWarningClicked != null) OnWarningClicked(); });
+            _warningItem.Font = _boldFont;
+            _warningItem.Visible = false;
+            menu.Items.Add(_warningItem);
+            // Here too, not only on the monitor's card: that is gone once the monitor is unplugged
+            _hideWarningItem = new ToolStripMenuItem("Hide this warning", null, (s, e) => { if (OnWarningHidden != null) OnWarningHidden(); });
+            _hideWarningItem.Visible = false;
+            menu.Items.Add(_hideWarningItem);
 
             // Rooms submenu: only shown while room switching is on (UpdateRoomsMenu)
             _roomsMenu = new ToolStripMenuItem("🖥️ Setups");
@@ -604,6 +684,8 @@ namespace Displicare
                 _notifyIcon.Dispose();
                 _notifyIcon = null;
             }
+
+            if (_warningIcon != null) { _warningIcon.Dispose(); _warningIcon = null; }
 
             if (_customIcon != null)
             {

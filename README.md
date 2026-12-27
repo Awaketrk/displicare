@@ -67,6 +67,10 @@ The **Displays** tab shows each monitor's capabilities, switches it between hard
 
 Turn on DDC/CI in your monitor's on-screen menu to get hardware brightness.
 
+**A "!" on the tray icon** means something is wrong with a monitor; the tooltip, the top of the right-click menu and the monitor's card on the Displays tab say what:
+- **It ignores brightness changes:** it accepts the command but keeps its old brightness. Changing the brightness once in the monitor's own menu usually helps, and the warning goes away by itself.
+- **It keeps disconnecting:** after three short connections in five minutes Displicare stops sending it brightness commands and dims it in software. You can also choose that yourself for any monitor with **Don't send brightness commands** on its card.
+
 **Deeper software dimming** (Displays > General Settings, off by default): Windows rejects gamma ramps that stray far from normal, which stops software dimming in SDR at 22% light and the warmest color temperatures early. This toggle lifts that limit with Windows' own `GdiIcmGammaRange` setting, as f.lux's expanded range does. It applies to all apps, asks for admin, works after you sign out or restart, and turning it off puts back what was there. Uninstalling Displicare puts it back too (Windows asks for admin). To undo it by hand, run this in an admin terminal:
 
 ```

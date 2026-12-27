@@ -102,6 +102,16 @@ namespace Displicare
         [DataMember]
         public bool UseHardwareBrightness { get; set; }
 
+        /// <summary>
+        /// Nothing is sent to this monitor over DDC/CI: set by the user, or by Displicare for one that kept disconnecting.
+        /// </summary>
+        [DataMember]
+        public bool BrightnessCommandsOff { get; set; }
+
+        /// <summary>The backlight (1-100%) the monitor was left at when its commands were turned off.</summary>
+        [DataMember]
+        public int BacklightLeftAt { get; set; }
+
         public DisplayProfile()
         {
             SetDefaults();
@@ -125,6 +135,7 @@ namespace Displicare
             Contrast = 1.0;
             Gamma = 1.0;
             UseHardwareBrightness = true;
+            BacklightLeftAt = 100;
         }
     }
 
@@ -416,12 +427,35 @@ namespace Displicare
         }
 
         /// <summary>
+        /// Whether every { and [ is closed. The serializer reads a file that was cut off as far as it goes and leaves the
+        /// rest at defaults, which would drop presets and setups without a word.
+        /// </summary>
+        internal static bool IsWhole(string json)
+        {
+            int depth = 0;
+            bool inText = false, any = false;
+            for (int i = 0; i < json.Length; i++)
+            {
+                char c = json[i];
+                if (inText)
+                {
+                    if (c == '\\') i++;
+                    else if (c == '"') inText = false;
+                }
+                else if (c == '"') inText = true;
+                else if (c == '{' || c == '[') { depth++; any = true; }
+                else if (c == '}' || c == ']') depth--;
+            }
+            return any && depth == 0 && !inText;
+        }
+
+        /// <summary>
         /// Deserializes settings JSON and clamps every value into range. Returns null if the JSON is unusable.
         /// Kept free of file and registry access so it can be unit tested.
         /// </summary>
         internal static AppSettings Parse(string json)
         {
-            if (string.IsNullOrWhiteSpace(json)) return null;
+            if (string.IsNullOrWhiteSpace(json) || !IsWhole(json)) return null;
 
             AppSettings settings;
             try
@@ -478,6 +512,7 @@ namespace Displicare
                 p.BlueGain = Sanitize(p.BlueGain, 0.1, 2.0, 1.0);
                 p.Contrast = Sanitize(p.Contrast, 0.5, 1.8, 1.0);
                 p.Gamma = Sanitize(p.Gamma, 0.5, 2.5, 1.0);
+                p.BacklightLeftAt = SanitizeInt(p.BacklightLeftAt, 1, 100, 100);
             }
 
             if (settings.CustomPresets == null)
@@ -638,6 +673,35 @@ namespace Displicare
             }
         }
 
+        /// <summary>
+        /// The settings file is there but couldn't be used, so this run started with defaults: it is copied aside before
+        /// the first save. Up to 2.5.4 that save simply replaced it, and every preset and setup was gone.
+        /// </summary>
+        private static bool _keepUnreadFile;
+        private static string _lastSaveError;
+
+        /// <summary>The file's text, waiting up to half a second for one that is locked (a backup or virus scan at sign-in).</summary>
+        internal static string ReadPatiently(string path)
+        {
+            for (int attempt = 1; ; attempt++)
+            {
+                try { return File.ReadAllText(path, Encoding.UTF8); }
+                catch (Exception ex)
+                {
+                    if (attempt >= 6 || !(ex is IOException || ex is UnauthorizedAccessException)) throw;
+                    System.Threading.Thread.Sleep(100);
+                }
+            }
+        }
+
+        /// <summary>Copies a settings file that couldn't be used to settings.unreadable-(date).json next to it. Throws if it can't.</summary>
+        internal static string KeepUnreadable(string path, DateTime now)
+        {
+            string copy = Path.Combine(Path.GetDirectoryName(path), "settings.unreadable-" + now.ToString("yyyyMMdd-HHmmss") + ".json");
+            File.Copy(path, copy, true);
+            return copy;
+        }
+
         public static AppSettings Load()
         {
             try
@@ -645,15 +709,18 @@ namespace Displicare
                 string path = GetConfigPath();
                 if (File.Exists(path))
                 {
-                    AppSettings settings = Parse(File.ReadAllText(path, Encoding.UTF8));
+                    _keepUnreadFile = true;
+                    AppSettings settings = Parse(ReadPatiently(path));
                     if (settings != null)
                     {
+                        _keepUnreadFile = false;
                         settings.StartWithWindows = IsRunOnStartupEnabled();
                         return settings;
                     }
+                    App.Log("Settings: " + path + " is damaged; starting with defaults");
                 }
             }
-            catch { }
+            catch (Exception ex) { App.Log("Settings: couldn't be read, starting with defaults (" + ex.Message + ")"); }
 
             AppSettings def = new AppSettings();
             EnsureSetups(def);
@@ -668,6 +735,12 @@ namespace Displicare
             {
                 string path = GetConfigPath();
                 string tmpPath = path + ".tmp";
+                if (_keepUnreadFile)
+                {
+                    // Not saved while this fails: the old settings are worth more than this run's
+                    if (File.Exists(path)) App.Log("Settings: the unreadable file is kept as " + KeepUnreadable(path, DateTime.Now));
+                    _keepUnreadFile = false;
+                }
                 WriteRoomsForDowngrade(settings);
 
                 using (MemoryStream ms = new MemoryStream())
@@ -701,10 +774,19 @@ namespace Displicare
                 {
                     SetRunOnStartup(settings.StartWithWindows, settings.StartMinimized);
                 }
+                _lastSaveError = null;
             }
-            catch { }
+            catch (Exception ex)
+            {
+                if (ex.Message != _lastSaveError) App.Log("Settings: couldn't be saved (" + ex.Message + ")"); // once, not on every change
+                _lastSaveError = ex.Message;
+            }
         }
 
+        /// <summary>
+        /// Whether Windows starts this copy. Another copy's entry doesn't count: up to 2.5.4 a portable copy took the
+        /// installed one's for its own, and turning it off there stopped the installed one from starting.
+        /// </summary>
         public static bool IsRunOnStartupEnabled()
         {
             try
@@ -714,7 +796,7 @@ namespace Displicare
                     if (key != null)
                     {
                         object val = key.GetValue(AppRegistryName);
-                        if (val != null) return true;
+                        if (val != null) return RunEntryStarts(val as string, System.Reflection.Assembly.GetExecutingAssembly().Location);
                         // Check legacy name
                         object legacyVal = key.GetValue(LegacyAppRegistryName);
                         return legacyVal != null;
@@ -771,7 +853,9 @@ namespace Displicare
                         }
                         else
                         {
-                            key.DeleteValue(AppRegistryName, false);
+                            // Only its own entry (see IsRunOnStartupEnabled)
+                            if (RunEntryStarts(key.GetValue(AppRegistryName) as string, System.Reflection.Assembly.GetExecutingAssembly().Location))
+                                key.DeleteValue(AppRegistryName, false);
                         }
                     }
                 }

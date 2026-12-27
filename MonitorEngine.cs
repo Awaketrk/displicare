@@ -12,6 +12,7 @@ namespace Displicare
         public DisplayInfo()
         {
             UserBrightness = 100;
+            BacklightLeftAt = 100;
             ColorTemperature = 6500;
             RedGain = 1.0;
             GreenGain = 1.0;
@@ -63,6 +64,38 @@ namespace Displicare
 
         // It has answered DDC/CI before but missed the last read: still treated as DDC/CI while RetryDdc asks again
         public bool DdcUnconfirmed { get; set; }
+
+        // It connected just now: asked for its brightness only after a few seconds, not in the middle of its handshake
+        public bool JustArrived { get; set; }
+        public DateTime ArrivedUtc { get; set; }
+
+        /// <summary>
+        /// Connected just now and not asked yet, so it isn't known whether its backlight can dim it. Until then it isn't
+        /// dimmed in software: that would come on top of a backlight that is probably low already.
+        /// </summary>
+        public bool AwaitingDdc { get; set; }
+
+        // Neither saved settings nor a reading yet, so UserBrightness is only the default: take the monitor's own later
+        public bool BrightnessUnknown { get; set; }
+
+        /// <summary>Nothing is sent to this monitor over DDC/CI, not even a question (MonitorEngine.SetDdcOff).</summary>
+        public bool DdcOff { get; set; }
+
+        /// <summary>The backlight a monitor with <see cref="DdcOff"/> was left at, 0-100%.</summary>
+        public int BacklightLeftAt { get; set; }
+
+        /// <summary>
+        /// The brightness for the software dimmer. A monitor whose commands were stopped keeps the backlight it had, so only
+        /// the rest is dimmed: 35% on a backlight left at 36% is almost nothing, not 35% of 36%.
+        /// </summary>
+        public int SoftwareBrightness
+        {
+            get
+            {
+                if (DdcOff) return MonitorEngine.SoftwareShare(UserBrightness, BacklightLeftAt);
+                return AwaitingDdc && UseHardwareBrightness ? 100 : UserBrightness;
+            }
+        }
     }
 
     public class ColorPreset
@@ -193,10 +226,18 @@ namespace Displicare
         private volatile bool _disposed = false;
         private volatile int _refreshGeneration;
 
-        public MonitorEngine()
+        // Monitors that get no DDC/CI at all, with the backlight each was left at
+        private readonly List<QuietMonitor> _ddcOff = new List<QuietMonitor>();
+
+        /// <param name="ddcOff">Monitors to send nothing to, with the backlight each was left at.</param>
+        internal MonitorEngine(IEnumerable<QuietMonitor> ddcOff)
         {
+            _verifyTimer = new Timer(VerifyBacklights, null, Timeout.Infinite, Timeout.Infinite);
+            _rampSaveTimer = new Timer(SavePendingRampStates, null, Timeout.Infinite, Timeout.Infinite);
+            if (ddcOff != null) _ddcOff.AddRange(ddcOff);
             _displays = new List<DisplayInfo>();
             RefreshDisplays();
+            RemoveOldRampStates();
         }
 
         private static bool TryFindExistingByFriendly(Dictionary<string, DisplayInfo> map, string friendly, out DisplayInfo match)
@@ -323,6 +364,15 @@ namespace Displicare
                     disp.DeviceString = d.DeviceString;
                     disp.IsPrimary = isPrimary;
 
+                    string ddcKey = DdcKey(disp);
+                    ApplyDdcOff(disp);
+                    DisplayInfo sameScreen;
+                    disp.ArrivedUtc = oldMap.Count == 0 ? DateTime.MinValue // the first read, at startup
+                        : oldMap.TryGetValue(ddcKey, out sameScreen) ? sameScreen.ArrivedUtc : DateTime.UtcNow;
+                    // Also when one more display change comes in meanwhile, as they do while a screen connects
+                    TimeSpan connectedFor = DateTime.UtcNow - disp.ArrivedUtc;
+                    disp.JustArrived = connectedFor >= TimeSpan.Zero && connectedFor < TimeSpan.FromSeconds(ArrivalSettleSeconds);
+
                     if (hasExisting && existing != null)
                     {
                         disp.UserBrightness = existing.UserBrightness;
@@ -363,10 +413,21 @@ namespace Displicare
                     if (hMonMap.TryGetValue(devName, out hMon))
                     {
                         disp.HMonitor = hMon;
+                        if (!disp.DdcOff && disp.JustArrived)
+                        {
+                            var known = KnownDdc(disp);
+                            ApplyDdcMiss(disp, known);
+                            // Back again without saved settings: at the backlight it had, not our default of 100
+                            if (!hasExisting && known != null) disp.UserBrightness = (int)known.CurrentBrightness;
+                            disp.BrightnessUnknown = hasExisting ? existing.BrightnessUnknown : known == null;
+                            // One that never answers (no DDC/CI) is dimmed right away
+                            lock (_knownDdc) disp.AwaitingDdc = known == null && !_silentDdc.Contains(ddcKey);
+                            App.Log("DDC/CI " + disp.FriendlyName + ": just connected, asking in " + ArrivalSettleSeconds + " s");
+                        }
 
                         // Query Physical Monitor capabilities on-demand, then destroy immediately
                         uint count = 0;
-                        if (GetNumberOfPhysicalMonitorsFromHMONITOR(hMon, out count) && count > 0)
+                        if (!disp.DdcOff && !disp.JustArrived && GetNumberOfPhysicalMonitorsFromHMONITOR(hMon, out count) && count > 0)
                         {
                             var physArray = new PHYSICAL_MONITOR[count];
                             if (GetPhysicalMonitorsFromHMONITOR(hMon, count, physArray))
@@ -402,7 +463,13 @@ namespace Displicare
                                     // A miss is often temporary (a monitor waking up, busy right after sign-in or during an HDMI
                                     // handshake), so it leaves the user's hardware/software choice alone; RetryDdc keeps
                                     // asking. A monitor that has answered before stays on its backlight meanwhile.
-                                    if (!foundBrightness) ApplyDdcMiss(disp, KnownDdc(disp));
+                                    if (!foundBrightness)
+                                    {
+                                        var known = KnownDdc(disp);
+                                        ApplyDdcMiss(disp, known);
+                                        if (!hasExisting && known != null) disp.UserBrightness = (int)known.CurrentBrightness;
+                                        disp.BrightnessUnknown = hasExisting ? existing.BrightnessUnknown : known == null;
+                                    }
                                     App.Log("DDC/CI " + disp.FriendlyName + ": " + (foundBrightness
                                         ? "backlight " + disp.CurrentBrightness + "% (range " + disp.MinBrightness + "-" + disp.MaxBrightness + ")"
                                         : "no answer, will retry"));
@@ -432,6 +499,8 @@ namespace Displicare
             int generation;
             lock (_displaysLock)
             {
+                // Once more: the user may have turned commands off or on while the monitors were being read
+                foreach (var nd in newDisplays) ApplyDdcOff(nd);
                 _displays.Clear();
                 _displays.AddRange(newDisplays);
                 generation = ++_refreshGeneration;
@@ -439,7 +508,7 @@ namespace Displicare
 
             // Also displays set to software: a monitor busy switching modes (HDR on/off) misses a read, and without
             // asking again its card would lose the DDC/CI option as if the monitor couldn't do it
-            var waiting = newDisplays.FindAll(x => (!x.SupportsDdcCi || x.DdcUnconfirmed) && x.HMonitor != IntPtr.Zero);
+            var waiting = newDisplays.FindAll(x => !x.DdcOff && (!x.SupportsDdcCi || x.DdcUnconfirmed) && x.HMonitor != IntPtr.Zero);
             if (waiting.Count > 0) ThreadPool.QueueUserWorkItem(_ => RetryDdc(waiting, generation));
         }
 
@@ -498,6 +567,149 @@ namespace Displicare
         /// <summary>Seconds after a refresh to ask again a display that didn't answer.</summary>
         private static readonly int[] DdcRetrySeconds = { 1, 3, 10, 30 };
 
+        /// <summary>A monitor that just connected is left alone this long (one of the steps above).</summary>
+        private const int ArrivalSettleSeconds = 3;
+
+        /// <summary>
+        /// What the software dimmer has to do on a backlight stuck at a level: 20% on one left at 40% is half. At most 100:
+        /// software can't make it brighter.
+        /// </summary>
+        internal static int SoftwareShare(int userBrightness, int backlight)
+        {
+            if (backlight >= 100) return userBrightness;
+            return Math.Max(0, Math.Min(100, (int)Math.Round(userBrightness * 100.0 / Math.Max(1, backlight))));
+        }
+
+        /// <summary>
+        /// Stops every DDC/CI command to a monitor, questions included, or allows them again (from the next refresh).
+        /// </summary>
+        internal void SetDdcOff(QuietMonitor monitor, bool off)
+        {
+            lock (_ddcOff)
+            {
+                _ddcOff.RemoveAll(q => q.Is(monitor.Key, monitor.Name));
+                if (off) _ddcOff.Add(monitor);
+            }
+            foreach (var d in Displays) ApplyDdcOff(d);
+        }
+
+        /// <summary>Marks a display as one that gets no commands, or not, as the list says now.</summary>
+        private void ApplyDdcOff(DisplayInfo d)
+        {
+            QuietMonitor quiet;
+            lock (_ddcOff) quiet = _ddcOff.Find(q => q.Is(DdcKey(d), d.FriendlyName));
+            d.DdcOff = quiet != null;
+            d.BacklightLeftAt = quiet != null ? quiet.BacklightLeftAt : 100;
+            if (quiet == null) return;
+            d.SupportsDdcCi = false;
+            d.DdcUnconfirmed = false;
+            d.AwaitingDdc = false;
+        }
+
+        /// <summary>The backlight a monitor last had as far as Displicare knows, connected or not; 100 when it never answered.</summary>
+        public int LastKnownBacklight(string key)
+        {
+            DisplayInfo known;
+            lock (_knownDdc) return _knownDdc.TryGetValue(key, out known) ? (int)known.CurrentBrightness : 100;
+        }
+
+        // ---- Does the monitor do what it was told? ----
+
+        private readonly Timer _verifyTimer;
+        private readonly HashSet<string> _unverified = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        private const int VerifyAfterMs = 1500, VerifyAgainMs = 1000;
+
+        /// <summary>Off while the hardware test drives the backlight itself.</summary>
+        public bool VerifyWrites = true;
+
+        /// <summary>
+        /// Raised (on a worker thread) when a monitor accepted a brightness twice and still reports another (the second
+        /// value, 0-100%).
+        /// </summary>
+        public event Action<DisplayInfo, int> BacklightIgnored;
+
+        /// <summary>Raised (on a worker thread) when a monitor reports the brightness it was given.</summary>
+        public event Action<DisplayInfo> BacklightFollowed;
+
+        /// <summary>
+        /// Whether a reading is the brightness that was written, give or take 5% of the monitor's range (at least one step).
+        /// </summary>
+        internal static bool FollowsWrite(uint read, uint written, uint min, uint max)
+        {
+            long off = Math.Abs((long)read - written);
+            return off <= Math.Max(1L, ((long)max - min) / 20);
+        }
+
+        /// <summary>
+        /// Reads back what was written, once the writes have settled. SetMonitorBrightness only says that the monitor took the
+        /// command: a Samsung LS24D60xU accepted 50% and stayed at 6% until its brightness was changed in its own menu.
+        /// </summary>
+        private void VerifyBacklights(object state)
+        {
+            try
+            {
+                List<string> names;
+                lock (_ddcSyncLock)
+                {
+                    if (_disposed) return;
+                    if (_ddcWorkerActive || _pendingBrightness.Count > 0)
+                    {
+                        _verifyTimer.Change(VerifyAfterMs, Timeout.Infinite);
+                        return;
+                    }
+                    names = new List<string>(_unverified);
+                    _unverified.Clear();
+                }
+                foreach (var d in Displays)
+                {
+                    if (!names.Contains(d.DeviceName)) continue;
+                    if (_disposed || !VerifyWrites) return;
+                    VerifyBacklight(d);
+                }
+            }
+            catch (ObjectDisposedException) { }
+            catch (Exception ex) { App.Log("Backlight check error: " + ex.Message); }
+        }
+
+        private void VerifyBacklight(DisplayInfo d)
+        {
+            if (!d.SupportsDdcCi || !d.UseHardwareBrightness || d.DdcOff || d.DdcUnconfirmed) return;
+            uint wanted = d.CurrentBrightness;
+            uint min, cur, max;
+            if (!TryReadDdc(d.HMonitor, out min, out cur, out max)) return; // a miss says nothing
+            if (!FollowsWrite(cur, PercentToRaw((int)wanted, min, max), min, max))
+            {
+                // Once more: it may have been busy, or just changed with its own buttons
+                if (!SetBacklight(d, (int)wanted)) return;
+                Thread.Sleep(VerifyAgainMs);
+                // A newer brightness was written meanwhile; that one gets its own check
+                if (_disposed || !VerifyWrites || d.DdcOff || d.CurrentBrightness != wanted) return;
+                if (!TryReadDdc(d.HMonitor, out min, out cur, out max)) return;
+                if (!FollowsWrite(cur, PercentToRaw((int)wanted, min, max), min, max))
+                {
+                    var ignored = BacklightIgnored;
+                    if (ignored != null) ignored(d, RawToPercent(cur, min, max));
+                    return;
+                }
+            }
+            var followed = BacklightFollowed;
+            if (followed != null) followed(d);
+        }
+
+        /// <summary>
+        /// For a monitor stuck at a brightness: when it now reports another (changed in its own menu), it gets Displicare's
+        /// again, and the check after that write says whether it follows. Runs in the background.
+        /// </summary>
+        public void RecheckStuckBacklight(DisplayInfo d, int stuckAt)
+        {
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                uint now;
+                if (_disposed || !VerifyWrites || d.DdcOff) return;
+                if (ReadBacklight(d, out now) && (int)now != stuckAt) QueueHardwareBrightness(d, d.UserBrightness);
+            });
+        }
+
         /// <summary>
         /// Raised (on a worker thread) when a display that didn't answer over DDC/CI does now; it can switch from the
         /// software dimmer back to its own backlight.
@@ -512,6 +724,9 @@ namespace Displicare
         // if the next reset's read succeeded, until a forced Solar Sync.
         private readonly Dictionary<string, DisplayInfo> _knownDdc = new Dictionary<string, DisplayInfo>(StringComparer.OrdinalIgnoreCase);
 
+        // Monitors that missed every question in this run (no DDC/CI, or off in their menu)
+        private readonly HashSet<string> _silentDdc = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
         private static string DdcKey(DisplayInfo disp)
         {
             return disp.MonitorKey ?? disp.DeviceName;
@@ -519,7 +734,11 @@ namespace Displicare
 
         private void RememberDdc(DisplayInfo disp)
         {
-            lock (_knownDdc) _knownDdc[DdcKey(disp)] = disp;
+            lock (_knownDdc)
+            {
+                _knownDdc[DdcKey(disp)] = disp;
+                _silentDdc.Remove(DdcKey(disp));
+            }
         }
 
         private DisplayInfo KnownDdc(DisplayInfo disp)
@@ -555,12 +774,24 @@ namespace Displicare
                 elapsed = at;
                 // A newer refresh replaced these display objects and does its own retrying
                 if (_disposed || generation != _refreshGeneration) return;
+                waiting.RemoveAll(x => x.DdcOff);
 
                 for (int i = waiting.Count - 1; i >= 0; i--)
                 {
                     var disp = waiting[i];
+                    if (disp.JustArrived && at < ArrivalSettleSeconds) continue;
                     uint min, cur, max;
-                    if (!TryReadDdc(disp.HMonitor, out min, out cur, out max)) continue;
+                    if (!TryReadDdc(disp.HMonitor, out min, out cur, out max))
+                    {
+                        if (disp.AwaitingDdc)
+                        {
+                            // No answer to the first question: dimmed in software meanwhile, as any other miss
+                            disp.AwaitingDdc = false;
+                            var missed = DdcLost;
+                            if (missed != null) missed(disp);
+                        }
+                        continue;
+                    }
                     SetDdcRange(disp, min, cur, max);
                     RememberDdc(disp);
                     waiting.RemoveAt(i);
@@ -573,6 +804,7 @@ namespace Displicare
             foreach (var disp in waiting)
             {
                 App.Log("DDC/CI " + disp.FriendlyName + ": still no answer" + (disp.UseHardwareBrightness ? ", using software brightness" : ""));
+                lock (_knownDdc) _silentDdc.Add(DdcKey(disp));
                 if (!disp.DdcUnconfirmed) continue;
                 // It really stopped answering (DDC/CI turned off in its menu): now software has to dim it
                 disp.DdcUnconfirmed = false;
@@ -613,6 +845,7 @@ namespace Displicare
         {
             disp.SupportsDdcCi = true;
             disp.DdcUnconfirmed = false;
+            disp.AwaitingDdc = false;
             disp.MinBrightness = min;
             disp.MaxBrightness = max;
             disp.CurrentBrightness = (uint)RawToPercent(cur, min, max);
@@ -759,7 +992,15 @@ namespace Displicare
 
                     if (targetDisp != null && targetDisp.SupportsDdcCi && targetDisp.HMonitor != IntPtr.Zero)
                     {
-                        ApplyHardwareBrightness(targetDisp, item.Value);
+                        if (ApplyHardwareBrightness(targetDisp, item.Value))
+                        {
+                            lock (_ddcSyncLock)
+                            {
+                                if (_disposed) return;
+                                _unverified.Add(targetDisp.DeviceName);
+                                _verifyTimer.Change(VerifyAfterMs, Timeout.Infinite);
+                            }
+                        }
                     }
                 }
 
@@ -788,6 +1029,7 @@ namespace Displicare
 
         internal bool SetBacklight(DisplayInfo disp, int value)
         {
+            if (disp.DdcOff) return false;
             lock (_i2cBusLock)
             {
                 try
@@ -828,7 +1070,7 @@ namespace Displicare
             if (disp == null) return;
 
             // If software brightness is active and below 100%, reapply software brightness instead of blowing out to 100% white
-            if (disp.UsesSoftwareBrightness && disp.UserBrightness != 100)
+            if (disp.UsesSoftwareBrightness && disp.SoftwareBrightness != 100)
             {
                 ApplyColorAndGamma(disp);
                 return;
@@ -963,7 +1205,7 @@ namespace Displicare
             double softwareBrightnessScale = 1.0;
             if (disp.UsesSoftwareBrightness)
             {
-                softwareBrightnessScale = SoftwareBrightnessScale(disp.UserBrightness);
+                softwareBrightnessScale = SoftwareBrightnessScale(disp.SoftwareBrightness);
             }
 
             // In HDR the signal is PQ, where scaling the signal flattens contrast and washes colors out. There the
@@ -973,7 +1215,7 @@ namespace Displicare
             double lightR = 1.0, lightG = 1.0, lightB = 1.0;
             if (pq)
             {
-                double light = disp.UsesSoftwareBrightness ? SoftwareLuminance(disp.UserBrightness) : 1.0;
+                double light = disp.UsesSoftwareBrightness ? SoftwareLuminance(disp.SoftwareBrightness) : 1.0;
                 lightR = Math.Pow(finalRedGain, DisplayGamma) * light;
                 lightG = Math.Pow(finalGreenGain, DisplayGamma) * light;
                 lightB = Math.Pow(finalBlueGain, DisplayGamma) * light;
@@ -1113,15 +1355,35 @@ namespace Displicare
             return true;
         }
 
-        // One file per display next to settings.json (so portable copies keep their own), e.g. gamma-DISPLAY1.dat
-        private static string RampStatePath(DisplayInfo disp)
+        // One file per monitor next to settings.json (so portable copies keep their own), e.g. gamma-GBT3214.dat. Up to
+        // 2.5.4 they were named after the output (gamma-DISPLAY1.dat), a number that changes, so old ones piled up
+        internal static string RampStateFileName(string monitorKey, string deviceName)
         {
             var name = new StringBuilder();
-            foreach (char c in disp.DeviceName ?? "")
+            foreach (char c in monitorKey ?? deviceName ?? "")
             {
                 if (char.IsLetterOrDigit(c)) name.Append(c);
+                else if (c == '#') name.Append('-'); // GBT3214#2
             }
-            return Path.Combine(ConfigManager.GetSettingsFolder(), "gamma-" + name + ".dat");
+            return "gamma-" + name + ".dat";
+        }
+
+        private static string RampStatePath(DisplayInfo disp)
+        {
+            return Path.Combine(ConfigManager.GetSettingsFolder(), RampStateFileName(disp.MonitorKey, disp.DeviceName));
+        }
+
+        /// <summary>After the first read, which still uses them: the files 2.5.4 and earlier left, by output number.</summary>
+        private void RemoveOldRampStates()
+        {
+            try
+            {
+                var used = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var d in Displays) used.Add(RampStatePath(d));
+                foreach (var file in Directory.GetFiles(ConfigManager.GetSettingsFolder(), "gamma-DISPLAY*.dat"))
+                    if (!used.Contains(file)) File.Delete(file);
+            }
+            catch (Exception ex) { App.Log("Couldn't remove old gamma files: " + ex.Message); }
         }
 
         private static bool LoadRampState(DisplayInfo disp, out ushort[] baseline, out ushort[] applied)
@@ -1131,34 +1393,75 @@ namespace Displicare
             try
             {
                 string path = RampStatePath(disp);
+                if (!File.Exists(path)) path = Path.Combine(ConfigManager.GetSettingsFolder(), RampStateFileName(null, disp.DeviceName));
                 return File.Exists(path) && TryDecodeRampState(File.ReadAllBytes(path), out baseline, out applied);
             }
             catch { return false; }
         }
 
         /// <summary>
-        /// Records the ramp we just wrote, synchronously so it's on disk before any crash that could leave it
-        /// behind. A ramp equal to the baseline needs no record.
+        /// Records the ramp we just wrote, so a crash that leaves it behind can be undone. The first change is on disk at
+        /// once; while a slider is being dragged only the last one is written, when it settles. Up to 2.5.4 every step
+        /// wrote the file on the UI thread. A ramp equal to the baseline needs no record.
         /// </summary>
-        private static void SaveRampState(DisplayInfo disp, ushort[] baseline, ushort[] applied)
+        private void SaveRampState(DisplayInfo disp, ushort[] baseline, ushort[] applied)
         {
             if (baseline == null || RampsMatch(baseline, applied))
             {
                 ClearRampState(disp);
                 return;
             }
-            try { File.WriteAllBytes(RampStatePath(disp), EncodeRampState(baseline, applied)); }
+            string path = RampStatePath(disp);
+            byte[] data = EncodeRampState(baseline, applied);
+            lock (_rampStates)
+            {
+                if (_rampStatesBusy)
+                {
+                    _rampStates[path] = data;
+                }
+                else
+                {
+                    WriteRampState(path, data);
+                    _rampStatesBusy = true;
+                }
+                if (!_disposed) _rampSaveTimer.Change(RampSaveDelayMs, Timeout.Infinite);
+                else FlushRampStates();
+            }
+        }
+
+        // Ramp records waiting for a drag to settle, by file; also the lock for the files themselves
+        private readonly Dictionary<string, byte[]> _rampStates = new Dictionary<string, byte[]>(StringComparer.OrdinalIgnoreCase);
+        private bool _rampStatesBusy;
+        private readonly Timer _rampSaveTimer;
+        private const int RampSaveDelayMs = 400;
+
+        private void SavePendingRampStates(object state)
+        {
+            lock (_rampStates) FlushRampStates();
+        }
+
+        private void FlushRampStates()
+        {
+            foreach (var pending in _rampStates) WriteRampState(pending.Key, pending.Value);
+            _rampStates.Clear();
+            _rampStatesBusy = false;
+        }
+
+        private static void WriteRampState(string path, byte[] data)
+        {
+            try { File.WriteAllBytes(path, data); }
             catch { }
         }
 
-        private static void ClearRampState(DisplayInfo disp)
+        private void ClearRampState(DisplayInfo disp)
         {
-            try
+            string path = RampStatePath(disp);
+            lock (_rampStates)
             {
-                string path = RampStatePath(disp);
-                if (File.Exists(path)) File.Delete(path);
+                _rampStates.Remove(path);
+                try { if (File.Exists(path)) File.Delete(path); }
+                catch { }
             }
-            catch { }
         }
 
         /// <summary>
@@ -1289,7 +1592,7 @@ namespace Displicare
         public bool HasCustomGammaOrColor(DisplayInfo disp)
         {
             if (disp == null) return false;
-            bool hasSoftwareBrightness = disp.UsesSoftwareBrightness && disp.UserBrightness != 100;
+            bool hasSoftwareBrightness = disp.UsesSoftwareBrightness && disp.SoftwareBrightness != 100;
             return hasSoftwareBrightness ||
                    disp.ColorTemperature != 6500 ||
                    Math.Abs(disp.RedGain - 1.0) > 0.001 ||
@@ -1503,6 +1806,12 @@ namespace Displicare
             lock (_ddcSyncLock)
             {
                 _pendingBrightness.Clear();
+                _verifyTimer.Dispose();
+            }
+            lock (_rampStates)
+            {
+                FlushRampStates(); // when the colors stay on after exit, their record has to be complete
+                _rampSaveTimer.Dispose();
             }
         }
     }

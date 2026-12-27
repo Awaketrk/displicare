@@ -106,6 +106,8 @@ namespace Displicare.Rooms
         bool busy;
         /// <summary>The safe hotkey or combo came during a switch: go to the safe setup when it's done.</summary>
         bool safeAfterSwitch;
+        /// <summary>A switch or a stream's layout change turned the taskbar's auto-hide off and it isn't back on yet.</summary>
+        volatile bool autoHideHeld;
         DateTime lastSwitchUtc = DateTime.MinValue;
         Setup pendingAudioSetup;
         DateTime pendingAudioUntil;
@@ -129,6 +131,9 @@ namespace Displicare.Rooms
 
         public bool IsRunning { get { return hotkeys != null; } }
         public bool Busy { get { return busy; } }
+
+        /// <summary>Screens going on and off now are Displicare's own doing: a switch is running or just finished.</summary>
+        public bool SwitchedRecently { get { return busy || DateTime.UtcNow - lastSwitchUtc < LearnQuietTime; } }
         public AppSettings Settings { get { return settings; } }
 
         public void Start()
@@ -234,10 +239,12 @@ namespace Displicare.Rooms
             pendingAudioSetup = null;
             ApplyController();
             if (streamTimer != null) streamTimer.Stop();
-            if (autoHideAfterStream)
+            safeAfterSwitch = false;
+            if (autoHideAfterStream || autoHideHeld)
             {
-                // Closing during a stream: don't leave the user without the auto-hide Displicare took away.
+                // Closing during a stream or a switch: don't leave the user without the auto-hide Displicare took away.
                 autoHideAfterStream = false;
+                autoHideHeld = false;
                 Taskbar.AutoHide = true;
             }
             RoomOverlay.CloseAll();
@@ -972,12 +979,7 @@ namespace Displicare.Rooms
                 ApplyResult result;
                 bool asked = false;
                 // Going from several screens to one can trip Explorer's "only one hidden toolbar per side" (see Taskbar).
-                bool autoHide = Taskbar.AutoHide;
-                if (autoHide)
-                {
-                    Taskbar.AutoHide = false;
-                    Thread.Sleep(300);
-                }
+                bool autoHide = HoldAutoHide();
                 try
                 {
                     result = LayoutEngine.Apply(profile, 10);
@@ -1060,12 +1062,35 @@ namespace Displicare.Rooms
             }
             catch (Exception) { }
             RaiseChanged();
-            if (safeAfterSwitch)
-            {
-                // The way back was asked for during this switch.
-                safeAfterSwitch = false;
-                dispatcher.BeginInvoke((Action)GoSafe);
-            }
+            FollowSafeRequest();
+        }
+
+        /// <summary>
+        /// The way back was asked for while a switch or a stream's layout change was running. Up to 2.5.4 one asked for
+        /// during a stream's change waited for the next switch, and undid that one.
+        /// </summary>
+        void FollowSafeRequest()
+        {
+            if (!safeAfterSwitch || busy) return;
+            safeAfterSwitch = false;
+            dispatcher.BeginInvoke((Action)GoSafe);
+        }
+
+        /// <summary>Turns the taskbar's auto-hide off for a change of screens. True when it was on (or still held off) and has to go back on.</summary>
+        bool HoldAutoHide()
+        {
+            if (!Taskbar.AutoHide) return autoHideHeld;
+            autoHideHeld = true;
+            Taskbar.AutoHide = false;
+            Thread.Sleep(300);
+            return true;
+        }
+
+        void ReleaseAutoHide()
+        {
+            autoHideHeld = false;
+            Taskbar.AutoHide = true;
+            RoomLog.Write("Taskbar auto-hide back on.");
         }
 
         /// <summary>
@@ -1762,9 +1787,9 @@ namespace Displicare.Rooms
             timer.Interval = TimeSpan.FromSeconds(2.5);
             timer.Tick += delegate
             {
+                if (busy) return; // another switch has begun: wait until that is over too
                 timer.Stop();
-                Taskbar.AutoHide = true;
-                RoomLog.Write("Taskbar auto-hide back on.");
+                if (autoHideHeld) ReleaseAutoHide();
             };
             timer.Start();
         }
@@ -1951,12 +1976,7 @@ namespace Displicare.Rooms
                 ApplyResult result;
                 // Several screens appearing or going at once trip Explorer's "only one hidden toolbar per side" with
                 // auto-hide on (see Taskbar); keep it off for the change and give Explorer a moment before turning it back on.
-                bool autoHide = Taskbar.AutoHide;
-                if (autoHide)
-                {
-                    Taskbar.AutoHide = false;
-                    Thread.Sleep(300);
-                }
+                bool autoHide = HoldAutoHide();
                 try { result = LayoutEngine.Apply(profile, waitSeconds); }
                 catch (Exception ex)
                 {
@@ -1967,8 +1987,7 @@ namespace Displicare.Rooms
                 if (autoHide)
                 {
                     Thread.Sleep(2500);
-                    Taskbar.AutoHide = true;
-                    RoomLog.Write("Taskbar auto-hide back on.");
+                    if (autoHideHeld) ReleaseAutoHide();
                 }
                 dispatcher.BeginInvoke((Action)delegate
                 {
@@ -1984,6 +2003,7 @@ namespace Displicare.Rooms
                     }
                     catch (Exception) { }
                     RaiseChanged();
+                    FollowSafeRequest();
                 });
             });
             thread.IsBackground = true;

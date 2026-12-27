@@ -105,10 +105,12 @@ namespace Displicare
             MainContentRoot.IsEnabled = false;
             try
             {
+                _engine.VerifyWrites = false; // the test checks its own writes
                 await test.RunAsync(cts.Token);
             }
             finally
             {
+                _engine.VerifyWrites = true;
                 _hardwareTestRunning = false;
                 _hardwareTest = null;
                 _hardwareTestCts = null;

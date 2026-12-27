@@ -39,6 +39,7 @@
     <Compile Include="SetupTests.cs" />
     <Compile Include="ArrangementTests.cs" />
     <Compile Include="DisplayEventTests.cs" />
+    <Compile Include="MonitorHealthTests.cs" />
   </ItemGroup>
   <Import Project="$(MSBuildToolsPath)\Microsoft.CSharp.targets" />
 </Project>

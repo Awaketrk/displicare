@@ -77,10 +77,10 @@ namespace Displicare
         {
             _isUpdatingUi = true;
             MonitorEngine.RampFullRange = GammaRange.IsUnlimited(GammaRange.Read());
-            _engine = new MonitorEngine();
+            _settings = ConfigManager.Load(); // first: it says which monitors not to send anything to
+            _engine = new MonitorEngine(DdcOffMonitors(_settings));
             _engine.DdcRecovered += d => Dispatcher.BeginInvoke((Action)(() => OnDdcRecovered(d)));
             _engine.DdcLost += d => Dispatcher.BeginInvoke((Action)(() => OnDdcLost(d)));
-            _settings = ConfigManager.Load();
 
             _saveDebounceTimer = new System.Windows.Threading.DispatcherTimer();
             _saveDebounceTimer.Interval = TimeSpan.FromMilliseconds(400);
@@ -96,11 +96,14 @@ namespace Displicare
             {
                 UpdateSolarCircadian(false);
                 RewriteBacklightsForSolarSync();
+                RecheckStuckMonitors();
+                DropSettledTroubles();
             };
 
             InitializeComponent();
 
             _tray = new TrayManager(this, _engine);
+            InitializeMonitorHealth();
 
             // Wire tray events
             _tray.OnSolarSyncToggled += (enabled) =>
@@ -258,13 +261,13 @@ namespace Displicare
             }
             else if (_engine.Displays.Count > 0)
             {
-                // If primary DDC/CI monitor has a real reading, prefer it over last saved setting.
-                // Only when it's actually in hardware mode: in software mode the backlight reading is unrelated.
+                // The main screen's saved brightness; without one (a first start) what the monitor reports. Up to 2.5.4 always
+                // the reading, so a monitor stuck at 6% put every screen at 6%
                 foreach (var d in _engine.Displays)
                 {
                     if (d.IsPrimary && d.SupportsDdcCi && d.UseHardwareBrightness)
                     {
-                        initialBrightness = (int)d.CurrentBrightness;
+                        initialBrightness = d.UserBrightness;
                         break;
                     }
                 }

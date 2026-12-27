@@ -171,8 +171,7 @@ namespace Displicare
             _engine.ApplyColorAndGamma(d);
             SyncDisplayProfilesToSettings();
             ScheduleSave();
-            BuildMonitorRows();
-            BuildDisplayHardwareCards();
+            ShowTroubles(); // rebuilds the rows and cards; a stuck backlight no longer matters in software
         }
 
         private void BuildDisplayHardwareCards()
@@ -256,6 +255,16 @@ namespace Displicare
                         sp.Children.Add(softNote);
                     }
                 }
+                else if (d.DdcOff)
+                {
+                    sp.Children.Add(new TextBlock
+                    {
+                        Text = "🎨 Dimmed in software. Displicare sends this monitor no brightness commands.",
+                        FontSize = 10.5,
+                        TextWrapping = TextWrapping.Wrap,
+                        Foreground = new SolidColorBrush(Color.FromRgb(179, 163, 174))
+                    });
+                }
                 else
                 {
                     var note = new TextBlock
@@ -277,6 +286,8 @@ namespace Displicare
                     sp.Children.Add(tip);
                 }
 
+                AddHealthToCard(sp, d);
+
                 if (d.IsHdr)
                 {
                     sp.Children.Add(CreateHdrNote());
@@ -289,7 +300,15 @@ namespace Displicare
 
         private static Border CreateHdrNote()
         {
-            var accent = Color.FromRgb(255, 195, 122);
+            return CreateNote("🌗 HDR is on",
+                "Color temperature, RGB, contrast, gamma and software brightness use the GPU gamma ramp, as in SDR, " +
+                "so games keep VRR (G-SYNC, FreeSync). Windows doesn't define the ramp for HDR, so colors and software " +
+                "dimming may look a little different there. Hardware DDC/CI brightness works normally.",
+                Color.FromRgb(255, 195, 122));
+        }
+
+        private static Border CreateNote(string title, string text, Color accent)
+        {
             var note = new Border
             {
                 Background = new SolidColorBrush(Color.FromArgb(28, accent.R, accent.G, accent.B)),
@@ -302,16 +321,14 @@ namespace Displicare
             var sp = new StackPanel();
             sp.Children.Add(new TextBlock
             {
-                Text = "🌗 HDR is on",
+                Text = title,
                 FontSize = 11,
                 FontWeight = FontWeights.Bold,
                 Foreground = new SolidColorBrush(accent)
             });
             sp.Children.Add(new TextBlock
             {
-                Text = "Color temperature, RGB, contrast, gamma and software brightness use the GPU gamma ramp, as in SDR, " +
-                       "so games keep VRR (G-SYNC, FreeSync). Windows doesn't define the ramp for HDR, so colors and software " +
-                       "dimming may look a little different there. Hardware DDC/CI brightness works normally.",
+                Text = text,
                 FontSize = 10.5,
                 TextWrapping = TextWrapping.Wrap,
                 LineHeight = 15,

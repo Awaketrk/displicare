@@ -238,7 +238,8 @@ namespace Displicare
         /// <summary>A monitor that used to answer DDC/CI missed every retry: software dimming takes over and its card says so.</summary>
         private void OnDdcLost(DisplayInfo d)
         {
-            if (_hardwareTestRunning || !_engine.Displays.Contains(d)) return;
+            // Exiting: the normal colors are back already, and this would dim the screen for good
+            if (_isExited || _hardwareTestRunning || !_engine.Displays.Contains(d)) return;
             _engine.ApplyColorAndGamma(d);
             PopulateDisplays();
             BuildMonitorRows();
@@ -247,8 +248,14 @@ namespace Displicare
 
         private void OnDdcRecovered(DisplayInfo d)
         {
-            if (_hardwareTestRunning || !_engine.Displays.Contains(d)) return;
+            if (_isExited || _hardwareTestRunning || !_engine.Displays.Contains(d)) return;
             RestoreHardwarePreference(new[] { d });
+            if (d.BrightnessUnknown)
+            {
+                // New here, without saved settings: it keeps its own brightness, not our default of 100
+                d.BrightnessUnknown = false;
+                if (d.UserBrightness == 100) d.UserBrightness = (int)d.CurrentBrightness;
+            }
             if (!d.UseHardwareBrightness)
             {
                 BuildDisplayHardwareCards(); // the DDC/CI option comes back; dimming stays in software as chosen
@@ -313,7 +320,7 @@ namespace Displicare
                 return;
             }
             _displayRefreshRunning = true;
-            var before = DisplayKeys(_engine.Displays);
+            var before = _engine.Displays;
             System.Threading.Tasks.Task.Run((Action)_engine.RefreshDisplays).ContinueWith(t =>
             {
                 var error = t.Exception;
@@ -328,7 +335,7 @@ namespace Displicare
             if (_hardwareTestCts != null) _hardwareTestCts.Cancel();
         }
 
-        private void DisplaysRefreshed(List<string> before, Exception error)
+        private void DisplaysRefreshed(List<DisplayInfo> before, Exception error)
         {
             _displayRefreshRunning = false;
             if (_isExited) return;
@@ -342,13 +349,17 @@ namespace Displicare
             }
             try
             {
+                NoteConnectedMonitors(before);
+
                 // First, so that nothing below can skip it. Only when a screen is there that wasn't: a monitor can come
                 // back without Windows reporting the display on, but an HDR switch or a game changing the resolution
                 // isn't a reason to write to every monitor
-                if (ScreenAppeared(before, DisplayKeys(_engine.Displays))) ScheduleBacklightRewrite();
+                if (ScreenAppeared(DisplayKeys(before), DisplayKeys(_engine.Displays))) ScheduleBacklightRewrite();
 
                 RestoreDisplayProfiles(); // a screen a room switch just turned on gets its own settings
+                WriteAllowedBacklight();
                 PopulateDisplays();
+                if (_troubles.Count > 0) ShowTroubles();
                 RoomsDisplaysChanged();
                 ShowSelectedDisplayOnSliders();
 
@@ -556,7 +567,8 @@ namespace Displicare
 
             foreach (var d in _engine.Displays)
             {
-                if (BacklightHoldsOurValue(d)) _engine.QueueHardwareBrightness(d, d.UserBrightness);
+                // One that hasn't answered since it connected is written when it does (OnDdcRecovered)
+                if (!d.DdcUnconfirmed && BacklightHoldsOurValue(d)) _engine.QueueHardwareBrightness(d, d.UserBrightness);
             }
             _lastBacklightRewriteUtc = DateTime.UtcNow;
             return true;
